@@ -224,6 +224,7 @@ class BlockWriter {
         this.blocks = {};
         this.counter = 0;
         this.tails = new Map(); 
+        this.variables = {};
     }
 
     uid (prefix) {
@@ -293,6 +294,31 @@ class BlockWriter {
         return [1, id];
     }
 
+    addReporter (opcode, parentId, fields, numInputs) {
+        const id = this.uid('r');
+        const block = {
+            opcode,
+            next: null,
+            parent: parentId,
+            inputs: {},
+            fields: fields || {},
+            shadow: false,
+            topLevel: false
+        };
+        if (numInputs) {
+            for (const [name, value] of Object.entries(numInputs)) {
+                block.inputs[name] = [1, [4, numStr(value)]];
+            }
+        }
+        this.blocks[id] = block;
+        return id;
+    }
+
+    defineVar (name, initial) {
+        const id = `v_${name}`;
+        this.variables[id] = [name, String(initial)];
+        return { name, id };
+    }
 
     appendControl (hatId, opcode, inputs) {
         const id = this.append(hatId, { opcode, rawInputs: inputs });
@@ -377,7 +403,7 @@ class CompactWriter {
 }
 
 function buildCompactLane (writer, lists, idxVar, opts, stepCount, x, y) {
-    const { gap, dur, note, inst } = lists;
+    const { at, dur, note, inst } = lists;
 
     const hat = writer.add('event_whenbroadcastreceived', {
         topLevel: true,
@@ -394,21 +420,19 @@ function buildCompactLane (writer, lists, idxVar, opts, stepCount, x, y) {
     writer.link(hat, setIdx);
     writer.link(setIdx, repeat);
 
+    const waitGate = writer.add('control_wait_until', { parent: repeat });
+    const gt = writer.add('operator_gt', { parent: waitGate });
+    const timer = writer.add('sensing_timer', { parent: gt.id });
+    gt.inputs.OPERAND1 = [2, timer.id];
+    gt.inputs.OPERAND2 = [2, writer.itemOf(at, idxVar, gt)];
+    waitGate.inputs.CONDITION = [2, gt.id];
+    repeat.inputs.SUBSTACK = [2, waitGate.id];
 
-    const ifRest = writer.add('control_if', { parent: repeat });
-    const gt = writer.add('operator_gt', { parent: ifRest, inputs: { OPERAND2: [1, [4, '0']] } });
-    gt.inputs.OPERAND1 = [2, writer.itemOf(gap, idxVar, gt)];
-    ifRest.inputs.CONDITION = [2, gt.id];
-    const restBlock = writer.add('music_restForBeats', { parent: ifRest });
-    restBlock.inputs.BEATS = [2, writer.itemOf(gap, idxVar, restBlock)];
-    ifRest.inputs.SUBSTACK = [2, restBlock.id];
-    repeat.inputs.SUBSTACK = [2, ifRest.id];
-
-    const ifPlay = writer.add('control_if', { parent: ifRest });
+    const ifPlay = writer.add('control_if', { parent: waitGate });
     const gtPlay = writer.add('operator_gt', { parent: ifPlay, inputs: { OPERAND2: [1, [4, '-1']] } });
     gtPlay.inputs.OPERAND1 = [2, writer.itemOf(inst, idxVar, gtPlay)];
     ifPlay.inputs.CONDITION = [2, gtPlay.id];
-    writer.link(ifRest, ifPlay);
+    writer.link(waitGate, ifPlay);
 
     const ifElse = writer.add('control_if_else', { parent: ifPlay });
     const eqDrum = writer.add('operator_equals', { parent: ifElse, inputs: { OPERAND2: [1, [4, '0']] } });
@@ -452,55 +476,43 @@ function buildCompactLane (writer, lists, idxVar, opts, stepCount, x, y) {
     writer.link(ifPlay, changeIdx);
 }
 
-function laneToStepData (lane, opts, secToBeats, stageBpm) {
-    const gap = [];
+function laneToStepData (lane, opts, secToBeats) {
+    const at = [];
     const dur = [];
     const note = [];
     const inst = [];
-    let cursorSec = 0;
     const drumBeats = LIMITS.BEAT_MIN;
     for (const n of lane) {
-        let gapBeats = n.startSec > cursorSec + 0.0002 ? secToBeats(n.startSec - cursorSec) : 0;
-        while (gapBeats > LIMITS.BEAT_MAX + 0.0001) {
-            gap.push(numStr(LIMITS.BEAT_MAX));
-            dur.push('0');
-            note.push('0');
-            inst.push('-1');
-            gapBeats -= LIMITS.BEAT_MAX;
-        }
+        at.push(numStr(n.startSec));
         if (n.isDrum) {
-            gap.push(numStr(gapBeats));
             dur.push(numStr(drumBeats));
             note.push(String(opts.useMidiBlocks ? n.pitch : n.drum));
             inst.push('0');
-            cursorSec = n.startSec + drumBeats * 60 / stageBpm;
         } else {
-            gap.push(numStr(gapBeats));
             dur.push(numStr(secToBeats(n.endSec - n.startSec)));
             note.push(String(n.pitch));
             inst.push(String(opts.useMidiBlocks ? n.program + 1 : instrumentForProgram(n.program)));
-            cursorSec = n.endSec;
         }
     }
-    return { gap, dur, note, inst };
+    return { at, dur, note, inst };
 }
 
 
-function buildCompactSprite (name, volume, lanes, opts, secToBeats, stageBpm) {
+function buildCompactSprite (name, volume, lanes, opts, secToBeats) {
     const writer = new CompactWriter();
     lanes.forEach((lane, laneIndex) => {
         const tag = `${laneIndex}`;
         const idxVar = writer.defineVar(`idx${tag}`, 1);
-        const data = laneToStepData(lane, opts, secToBeats, stageBpm);
+        const data = laneToStepData(lane, opts, secToBeats);
         const lists = {
-            gap: writer.defineList(`gap${tag}`, data.gap),
+            at: writer.defineList(`at${tag}`, data.at),
             dur: writer.defineList(`dur${tag}`, data.dur),
             note: writer.defineList(`note${tag}`, data.note),
             inst: writer.defineList(`inst${tag}`, data.inst)
         };
         const x = 40 + (laneIndex % 6) * 460;
         const y = 40 + Math.floor(laneIndex / 6) * 620;
-        buildCompactLane(writer, lists, idxVar, opts, data.gap.length, x, y);
+        buildCompactLane(writer, lists, idxVar, opts, data.at.length, x, y);
     });
     for (const block of Object.values(writer.blocks)) {
         delete block.id;
@@ -509,52 +521,37 @@ function buildCompactSprite (name, volume, lanes, opts, secToBeats, stageBpm) {
 }
 
 
-function laneToSteps (lane, secToBeats, stageBpm) {
+function laneToSteps (lane, secToBeatAbs, secToBeats) {
     const steps = [];
-    let cursorSec = 0;
     const drumBeats = LIMITS.BEAT_MIN;
     for (const n of lane) {
-        let gap = n.startSec > cursorSec + 0.0002 ? secToBeats(n.startSec - cursorSec) : 0;
-        const dur = n.isDrum ? drumBeats : secToBeats(n.endSec - n.startSec);
-        const step = {
-            gap,
-            dur,
+        steps.push({
+            t: secToBeatAbs(n.startSec),
+            dur: n.isDrum ? drumBeats : secToBeats(n.endSec - n.startSec),
             isDrum: !!n.isDrum,
             pitch: n.pitch,
             drum: n.drum,
             program: n.program
-        };
-
-        if (steps.length && gap > 0) {
-            const prev = steps[steps.length - 1];
-            const maxAbsorb = prev.isDrum ? LIMITS.BEAT_MAX : 0.25;
-            if (gap < maxAbsorb && Number(prev.dur) + gap <= LIMITS.BEAT_MAX) {
-                prev.dur = numStr(Number(prev.dur) + gap);
-                step.gap = 0;
-            }
-        }
-        steps.push(step);
-        cursorSec = n.isDrum ? n.startSec + drumBeats * 60 / stageBpm : n.endSec;
+        });
     }
     return steps;
 }
 
 function stepsEqual (a, b, tol) {
-    return Math.abs(a.gap - b.gap) <= tol && Math.abs(a.dur - b.dur) <= tol &&
+    return Math.abs(a.dur - b.dur) <= tol &&
         a.isDrum === b.isDrum && a.pitch === b.pitch &&
         a.drum === b.drum && a.program === b.program;
 }
 
 function seqMatch (steps, a, b, len, tol) {
-    let sumA = 0;
-    let sumB = 0;
     for (let i = 0; i < len; i++) {
+        if (steps[a + i].repeat || steps[b + i].repeat) return false;
         if (!stepsEqual(steps[a + i], steps[b + i], tol)) return false;
-        sumA += steps[a + i].dur + steps[a + i].gap;
-        sumB += steps[b + i].dur + steps[b + i].gap;
+        const relA = i ? steps[a + i].t - steps[a].t : 0;
+        const relB = i ? steps[b + i].t - steps[b].t : 0;
+        if (Math.abs(relA - relB) > tol) return false;
     }
-
-    return Math.abs(sumA - sumB) <= tol;
+    return Math.abs((steps[a + len - 1].t - steps[a].t) - (steps[b + len - 1].t - steps[b].t)) <= tol;
 }
 
 
@@ -576,16 +573,38 @@ function compressPhrases (steps, maxPasses, maxLen, tol) {
             }
         }
         if (!best || best.gain <= 0) break;
-        const node = { repeat: best.k, body: items.slice(best.i, best.i + best.len) };
+        const node = {
+            repeat: best.k,
+            body: items.slice(best.i, best.i + best.len),
+            span: items[best.i + best.len].t - items[best.i].t
+        };
         items = [...items.slice(0, best.i), node, ...items.slice(best.i + best.k * best.len)];
     }
     return items;
 }
 
-function emitStep (writer, chainId, step, opts, instrumentFixed) {
-    if (step.gap >= LIMITS.BEAT_MIN) {
-        emitRest(writer, chainId, step.gap);
+
+function emitWaitUntil (writer, chainId, targetSec, baseVar, offsetSec) {
+    const waitId = writer.append(chainId, { opcode: 'control_wait_until' });
+    const gtId = writer.addReporter('operator_gt', waitId);
+    const gt = writer.blocks[gtId];
+    const timerId = writer.addReporter('sensing_timer', gtId);
+    gt.inputs.OPERAND1 = [2, timerId];
+    if (baseVar && Math.abs(offsetSec) > 1e-6) {
+        const addId = writer.addReporter('operator_add', gtId, {}, { NUM2: offsetSec });
+        const varId = writer.addReporter('data_variable', addId, { VARIABLE: [baseVar.name, baseVar.id] });
+        writer.blocks[addId].inputs.NUM1 = [2, varId];
+        gt.inputs.OPERAND2 = [2, addId];
+    } else if (baseVar) {
+        const varId = writer.addReporter('data_variable', gtId, { VARIABLE: [baseVar.name, baseVar.id] });
+        gt.inputs.OPERAND2 = [2, varId];
+    } else {
+        gt.inputs.OPERAND2 = [1, [4, numStr(targetSec)]];
     }
+    writer.blocks[waitId].inputs.CONDITION = [2, gtId];
+}
+
+function emitStep (writer, chainId, step, opts, instrumentFixed) {
     if (step.isDrum) {
         if (opts.useMidiBlocks) {
             writer.append(chainId, {
@@ -623,17 +642,37 @@ function emitStep (writer, chainId, step, opts, instrumentFixed) {
     }
 }
 
-function emitPhraseItems (writer, chainId, items, opts, instrumentFixed) {
+function emitPhraseItems (writer, chainId, items, opts, instrumentFixed, baseVar, secPerBeat, baseStartBeat) {
     if (!items.length) return null;
     const startTail = writer.tails.get(chainId) || chainId;
     for (const item of items) {
         if (item.repeat) {
+            const groupStartBeat = item.body[0].t;
+            writer.append(chainId, {
+                opcode: 'data_setvariableto',
+                fields: { VARIABLE: [baseVar.name, baseVar.id] },
+                numInputs: { VALUE: groupStartBeat * secPerBeat }
+            });
             const repId = writer.appendControl(chainId, 'control_repeat', {
                 TIMES: [1, [4, String(item.repeat)]]
             });
-            const bodyFirst = emitPhraseItems(writer, repId, item.body, opts, instrumentFixed);
-            if (bodyFirst) writer.blocks[repId].inputs.SUBSTACK = [2, bodyFirst];
+            const bodyFirst = emitPhraseItems(
+                writer, repId, item.body, opts, instrumentFixed, baseVar, secPerBeat, groupStartBeat
+            );
+            writer.append(repId, {
+                opcode: 'data_changevariableby',
+                fields: { VARIABLE: [baseVar.name, baseVar.id] },
+                numInputs: { VALUE: item.span * secPerBeat }
+            });
+            writer.blocks[repId].inputs.SUBSTACK = [2, bodyFirst];
+            writer.blocks[repId].next = null;
+            writer.tails.set(chainId, repId);
         } else {
+            if (baseVar && baseStartBeat !== undefined) {
+                emitWaitUntil(writer, chainId, 0, baseVar, (item.t - baseStartBeat) * secPerBeat);
+            } else {
+                emitWaitUntil(writer, chainId, item.t * secPerBeat, null, 0);
+            }
             emitStep(writer, chainId, item, opts, instrumentFixed);
         }
     }
@@ -701,7 +740,9 @@ function convertMidiToBlocks (midi, options) {
         stageBpm = clamp(Math.ceil((maxNoteSec * 60 / LIMITS.BEAT_MAX) * 100) / 100, LIMITS.TEMPO_MIN, LIMITS.TEMPO_MAX);
         warnings.push(`Adjusted Scratch tempo to ${stageBpm} BPM so that long notes fit the 100-beat block limit.`);
     }
-    const secToBeats = sec => clamp(sec * stageBpm / 60, LIMITS.BEAT_MIN, 100);
+    const secToBeatAbs = sec => sec * stageBpm / 60;
+    const secToBeats = sec => clamp(secToBeatAbs(sec), LIMITS.BEAT_MIN, LIMITS.BEAT_MAX);
+    const secPerBeat = 60 / stageBpm;
 
 
     const stageWriter = new BlockWriter();
@@ -710,6 +751,7 @@ function convertMidiToBlocks (midi, options) {
         opcode: 'music_setTempo',
         numInputs: { TEMPO: stageBpm }
     });
+    stageWriter.append(flag, { opcode: 'sensing_resettimer' });
     stageWriter.append(flag, {
         opcode: 'event_broadcast',
         rawInputs: { BROADCAST_INPUT: [1, [11, BROADCAST_NAME, BROADCAST_ID]] }
@@ -726,7 +768,7 @@ function convertMidiToBlocks (midi, options) {
         const lanes = allLanes.filter(entry => entry.layer === l).map(entry => entry.notes);
         const volume = volumes[l];
         const name = activeLayers.length === 1 ? 'Player' : `Player ${layerIndex + 1} (${volume}%)`;
-        return buildCompactSprite(name, volume, lanes, opts, secToBeats, stageBpm);
+        return buildCompactSprite(name, volume, lanes, opts, secToBeats);
     });
 
 
@@ -759,8 +801,9 @@ function convertMidiToBlocks (midi, options) {
             let laneCount = 0;
 
             chosenLanes.forEach((lane, laneIndex) => {
-                const steps = laneToSteps(lane, secToBeats, stageBpm);
+                const steps = laneToSteps(lane, secToBeatAbs, secToBeats);
                 const items = compressPhrases(steps, 12, 64, opts.phraseTolerance);
+                const baseVar = writer.defineVar(`base${laneIndex}`, 0);
                 const x = 40 + (laneIndex % 5) * 480;
                 const y = 40 + Math.floor(laneIndex / 5) * 900;
                 const hat = writer.addHat('event_whenbroadcastreceived', x, y, {
@@ -779,7 +822,7 @@ function convertMidiToBlocks (midi, options) {
                         });
                     }
                 }
-                emitPhraseItems(writer, hat, items, opts, true);
+                emitPhraseItems(writer, hat, items, opts, true, baseVar, secPerBeat, undefined);
                 laneCount++;
             });
 
@@ -789,6 +832,7 @@ function convertMidiToBlocks (midi, options) {
                 name: groupList.length === 1 ? 'Player' : `${label} ${spriteIndex}`,
                 volume: 100,
                 blocks: writer.blocks,
+                variables: writer.variables,
                 laneCount
             });
         }
@@ -831,17 +875,6 @@ function convertMidiToBlocks (midi, options) {
     };
 
     return { stageBlocks: stageWriter.blocks, sprites, stats };
-}
-
-function emitRest (writer, hat, beats) {
-    let remaining = beats;
-    while (remaining > LIMITS.BEAT_MAX + 0.0001) {
-        writer.append(hat, { opcode: 'music_restForBeats', numInputs: { BEATS: LIMITS.BEAT_MAX } });
-        remaining -= LIMITS.BEAT_MAX;
-    }
-    if (remaining >= LIMITS.BEAT_MIN) {
-        writer.append(hat, { opcode: 'music_restForBeats', numInputs: { BEATS: remaining } });
-    }
 }
 
 module.exports = { convertMidiToBlocks, extractNotes, computeMaxPolyphony, allocateLanes, BROADCAST_NAME, BROADCAST_ID };

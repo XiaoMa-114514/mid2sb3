@@ -184,9 +184,10 @@ const KNOWN_OPCODES = new Set([
     'music_setTempo', 'music_setInstrument', 'music_playNoteForBeats',
     'music_playDrumForBeats', 'music_restForBeats', 'music_menu_INSTRUMENT',
     'music_menu_DRUM', 'midiSetInstrument', 'midiPlayDrumForBeats',
-    'data_setvariableto', 'data_changevariableby', 'data_itemoflist',
-    'control_repeat', 'control_if', 'control_if_else',
-    'operator_gt', 'operator_equals'
+    'data_setvariableto', 'data_changevariableby', 'data_itemoflist', 'data_variable',
+    'control_repeat', 'control_if', 'control_if_else', 'control_wait_until',
+    'operator_gt', 'operator_equals', 'operator_add',
+    'sensing_timer', 'sensing_resettimer'
 ]);
 
 

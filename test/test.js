@@ -218,42 +218,87 @@ test('convertBuffer produces a valid .sb3 project with accurate notes', () => {
     assert.ok(opcodes.has('music_setInstrument'));
     assert.ok(opcodes.has('music_menu_INSTRUMENT'));
     assert.ok(opcodes.has('music_menu_DRUM'));
-    assert.ok(opcodes.has('music_restForBeats'));
+    assert.ok(opcodes.has('control_wait_until'));
+    assert.ok(opcodes.has('sensing_timer'));
+    assert.ok(opcodes.has('sensing_resettimer'));
     assert.ok(opcodes.has('music_setTempo'));
     assert.ok(opcodes.has('event_broadcast'));
     assert.ok(opcodes.has('event_whenbroadcastreceived'));
 });
 
+// 解释展开模式的积木链，模拟全局计时器与各声部变量，重建每个音符的绝对时间。
+function reconstructExpanded (converted) {
+    const emitted = [];
+    const secPerBeat = 60 / converted.stats.stageBpm;
+    for (const sprite of converted.sprites) {
+        const blocks = sprite.blocks;
+        const hats = Object.values(blocks).filter(b => !Array.isArray(b) && b.opcode === 'event_whenbroadcastreceived');
+        const initVars = {};
+        for (const [id, entry] of Object.entries(sprite.variables || {})) initVars[id] = Number(entry[1]);
+        for (const hat of hats) {
+            const hatId = hat.id || Object.keys(blocks).find(k => blocks[k] === hat);
+            const vars = Object.assign({}, initVars);
+            function runChain (startId, guard) {
+                let clock = 0;
+                let id = startId;
+                while (id && guard++ < 100000) {
+                    const b = blocks[id];
+                    if (!b || Array.isArray(b)) break;
+                    if (b.opcode === 'control_wait_until') {
+                        const gt = blocks[b.inputs.CONDITION[1]];
+                        assert.strictEqual(gt.opcode, 'operator_gt');
+                        assert.strictEqual(blocks[gt.inputs.OPERAND1[1]].opcode, 'sensing_timer');
+                        const target = resolveNumber(gt.inputs.OPERAND2, vars, blocks);
+                        clock = target;
+                    } else if (b.opcode === 'data_setvariableto') {
+                        vars[b.fields.VARIABLE[1]] = resolveNumber(b.inputs.VALUE, vars, blocks);
+                    } else if (b.opcode === 'data_changevariableby') {
+                        vars[b.fields.VARIABLE[1]] += resolveNumber(b.inputs.VALUE, vars, blocks);
+                    } else if (b.opcode === 'control_repeat') {
+                        const times = Number(b.inputs.TIMES[1][1]);
+                        const sub = b.inputs.SUBSTACK[1];
+                        assert.ok(sub && blocks[sub], 'control_repeat must have a SUBSTACK');
+                        for (let r = 0; r < times; r++) runChain(sub, guard);
+                    } else if (b.opcode === 'music_playNoteForBeats' || b.opcode === 'music_playDrumForBeats' ||
+                               b.opcode === 'midiPlayDrumForBeats') {
+                        const beats = Number(b.inputs.BEATS[1][1]);
+                        const durSec = beats * secPerBeat;
+                        if (b.opcode === 'music_playNoteForBeats') {
+                            emitted.push({
+                                isDrum: false,
+                                pitch: Number(b.inputs.NOTE[1][1]),
+                                startSec: clock,
+                                endSec: clock + durSec
+                            });
+                        } else {
+                            emitted.push({ isDrum: true, startSec: clock });
+                        }
+                        clock += durSec;
+                    }
+                    id = b.next;
+                }
+            }
+            runChain(hat.next, 0);
+        }
+    }
+    return emitted;
+}
+
+function resolveNumber (desc, vars, blocks) {
+    if (desc[0] === 1 || desc[0] === 4) return Number(desc[1][1]);
+    const b = blocks[desc[1]];
+    if (b.opcode === 'data_variable') return vars[b.fields.VARIABLE[1]] || 0;
+    if (b.opcode === 'operator_add') {
+        return resolveNumber(b.inputs.NUM1, vars, blocks) + resolveNumber(b.inputs.NUM2, vars, blocks);
+    }
+    throw new Error(`Unexpected operand opcode ${b.opcode}`);
+}
+
 test('reconstructed note timing and pitches match the source MIDI', () => {
     const { midi, converted } = convertBuffer(midiBuf);
     const { extractNotes } = require('../src/converter');
     const source = extractNotes(midi, { minNoteSec: 0.02, pitchBend: false });
-    const emitted = [];
-    for (const sprite of converted.sprites) {
-        const blocks = sprite.blocks;
-        const hats = Object.values(blocks).filter(b => b.opcode === 'event_whenbroadcastreceived');
-        for (const hat of hats) {
-            let cur = blocks[hat.id || Object.keys(blocks).find(k => blocks[k] === hat)];
-            let elapsed = 0;
-            while (cur && cur.next) {
-                cur = blocks[cur.next];
-                const beats = Number(cur.inputs && cur.inputs.BEATS && cur.inputs.BEATS[1][1]);
-                const durSec = beats * 60 / converted.stats.stageBpm;
-                if (cur.opcode === 'music_restForBeats') {
-                    elapsed += durSec;
-                } else if (cur.opcode === 'music_playNoteForBeats') {
-                    const pitch = Number(cur.inputs.NOTE[1][1]);
-                    emitted.push({ isDrum: false, pitch, startSec: elapsed, endSec: elapsed + durSec });
-                    elapsed += durSec;
-                } else if (cur.opcode === 'music_playDrumForBeats') {
-                    const menu = blocks[cur.inputs.DRUM[1]];
-                    const scratchDrum = Number(menu.fields.DRUM[0]);
-                    emitted.push({ isDrum: true, drum: scratchDrum, startSec: elapsed });
-                    elapsed += durSec;
-                }
-            }
-        }
-    }
+    const emitted = reconstructExpanded(converted);
     const srcMelodic = source.filter(n => !n.isDrum).sort((a, b) => a.startSec - b.startSec || a.pitch - b.pitch);
     const outMelodic = emitted.filter(n => !n.isDrum).sort((a, b) => a.startSec - b.startSec || a.pitch - b.pitch);
     assert.strictEqual(outMelodic.length, srcMelodic.length);
@@ -321,14 +366,22 @@ test('compact list-driven mode reproduces all notes with few blocks', () => {
     for (const target of project.targets.slice(1)) {
         const lists = target.lists;
         let lanes = 0;
-        for (const key of Object.keys(lists)) if (key.startsWith('l_gap')) lanes++;
+        for (const key of Object.keys(lists)) if (key.startsWith('l_at')) lanes++;
         for (let i = 0; i < lanes; i++) {
+            const at = lists['l_at' + i][1];
+            let prev = -1;
+            for (const t of at) {
+                assert.ok(Number(t) >= prev, 'compact absolute times must be non-decreasing');
+                prev = Number(t);
+            }
             const inst = lists['l_inst' + i][1];
             for (const v of inst) {
                 if (Number(v) === 0) drums++;
                 else if (Number(v) > 0) notes++;
             }
         }
+        assert.ok(Object.values(target.blocks).some(b => !Array.isArray(b) && b.opcode === 'control_wait_until'),
+            'compact lanes must gate on the global timer');
     }
     assert.strictEqual(notes, converted.stats.melodicNotes);
     assert.strictEqual(drums, converted.stats.drumNotes);
@@ -393,6 +446,49 @@ test('expanded mode block graph executes every note via SUBSTACK and repeat', ()
         }
     }
     assert.strictEqual(total, 12, 'expanded block graph should play all 12 notes');
+});
+
+test('long multi-track song stays in sync in expanded and compact modes', () => {
+    const buf = require('fs').readFileSync(require('path').join(__dirname, '..', 'beautiful world.mid'));
+    const { extractNotes } = require('../src/converter');
+    for (const compact of [false, true]) {
+        const { midi, converted } = convertBuffer(buf, { compact, velocityLayers: 1 });
+        const source = extractNotes(midi, { minNoteSec: 0.02, pitchBend: false })
+            .filter(n => !n.isDrum);
+        const emitted = compact ? [] : reconstructExpanded(converted).filter(n => !n.isDrum);
+        if (compact) {
+            for (const target of converted.sprites) {
+                const lists = target.lists;
+                const lanes = Object.keys(lists).filter(k => k.startsWith('l_at')).map(k => k.slice(4));
+                for (const i of lanes) {
+                    const at = lists['l_at' + i][1];
+                    const note = lists['l_note' + i][1];
+                    const inst = lists['l_inst' + i][1];
+                    for (let j = 0; j < at.length; j++) {
+                        if (inst[j] !== '-1') emitted.push({ pitch: Number(note[j]), startSec: Number(at[j]) });
+                    }
+                }
+            }
+        }
+        assert.strictEqual(emitted.length, source.length, `${compact ? 'compact' : 'expanded'} note count`);
+        const remaining = source.slice();
+        let maxDiff = 0;
+        for (const e of emitted) {
+            let best = -1;
+            let bestDiff = Infinity;
+            for (let j = 0; j < remaining.length; j++) {
+                if (remaining[j].pitch !== e.pitch) continue;
+                const d = Math.abs(remaining[j].startSec - e.startSec);
+                if (d < bestDiff) { bestDiff = d; best = j; }
+            }
+            assert.ok(best !== -1 && bestDiff < 0.005,
+                `${compact ? 'compact' : 'expanded'} unmatched note ${e.pitch}@${e.startSec}`);
+            maxDiff = Math.max(maxDiff, bestDiff);
+            remaining.splice(best, 1);
+        }
+        assert.strictEqual(remaining.length, 0);
+        assert.ok(maxDiff < 0.005, `${compact ? 'compact' : 'expanded'} max start drift ${maxDiff}s`);
+    }
 });
 
 console.log(`\n${passed} tests passed.`);
