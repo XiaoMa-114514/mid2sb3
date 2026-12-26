@@ -1,0 +1,23 @@
+{
+  "name": "mid2sb3",
+  "version": "1.0.0",
+  "description": "将MIDE(mid)文件的节奏转换为Scratch 3.0(sb3)的扩展(音乐)积木块",
+  "main": "src/index.js",
+  "bin": {
+    "mid2sb3": "src/cli.js"
+  },
+  "scripts": {
+    "test": "node test/test.js"
+  },
+  "engines": {
+    "node": ">=14"
+  },
+  "license": "MIT",
+  "keywords": [
+    "midi",
+    "scratch",
+    "sb3",
+    "music-extension"
+  ],
+  "dependencies": {}
+}
